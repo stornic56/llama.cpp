@@ -1,0 +1,352 @@
+# Binarios portables de PRUEBA para el shader dedicado iq4_nl (mat-vec).
+#
+# Publica una Pre-release con tag fijo "iq4nl-test-bins" en este fork con 4
+# paquetes: {base757, pr} x {linux, win}. No es parte del release oficial.
+#
+# Flags tomados de .github/workflows/release.yml (no inventados):
+#   Linux ubuntu-22.04 (job "ubuntu-vulkan"):
+#     - LunarG: packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+#       apt: build-essential mesa-vulkan-drivers vulkan-sdk libssl-dev
+#     - cmake -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON
+#             -DGGML_VULKAN=ON
+#             -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+#     - pack:  tar -czf ... -C ./build/bin .
+#   Windows windows-2025 (job "windows", backend vulkan x64):
+#     - VULKAN_VERSION: 1.4.357.0 (LunarG SDK installer, x64)
+#     - choco install ninja ; choco install llvm --version=22.1.8
+#     - cmake -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF
+#             -DGGML_BACKEND_DL=ON -DLLAMA_BUILD_BORINGSSL=ON
+#     - generador por defecto (Visual Studio / MSVC): el job vulkan x64 NO
+#       pasa -G ni toolchain; ese trabajo lo hace el job "windows-cpu".
+#   env.CMAKE_ARGS global de release.yml:
+#     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON
+#     -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON
+#
+# Ajustes respecto a release.yml (solo los necesarios para este fin):
+#   - TESTS=ON, RPC=OFF, CONNECT=OFF, CURL=OFF; solo 4 targets.
+#   - GGML_BACKEND_DL=OFF y GGML_CPU_ALL_VARIANTS=OFF en ambos OS.
+#     release.yml usa BACKEND_DL=ON, donde los backends son plugins que
+#     se cargan con dlopen y NO son dependencias de enlace: compilar
+#     solo los 4 ejecutables dejaria fuera ggml-vulkan y ggml-cpu-*.
+#     Con OFF van enlazados dentro de libggml/libllama y el paquete es
+#     autonomo. Se pierde la portabilidad entre microarquitecturas de
+#     CPU (un solo ggml-cpu generico), aceptable para binarios de prueba.
+#   - Windows: generador por defecto de Visual Studio (MSVC), sin -G,
+#     sin Ninja, sin LLVM, igual que el job vulkan x64 de release.yml.
+#     Los artefactos quedan en build/bin/Release.
+
+name: build-iq4nl-bins
+
+on:
+  push:
+    branches: [ci-iq4nl-bins]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iq4nl-test-bins
+  queue: max
+  cancel-in-progress: false
+
+env:
+  PR_SHA: 35f028ca1e548e0b2c030f4158db1a159c3ccabb
+  BASE_SHA: 757b728aa93d7d14052e14abc0d2badb9f4ff380
+  VULKAN_VERSION: 1.4.357.0
+
+jobs:
+  build:
+    name: ${{ matrix.variant }}-${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: linux
+            variant: base757
+          - os: ubuntu-22.04
+            label: linux
+            variant: pr
+          - os: windows-2025
+            label: win
+            variant: base757
+          - os: windows-2025
+            label: win
+            variant: pr
+
+    steps:
+      - name: Checkout (rama de la PR)
+        uses: actions/checkout@v6
+        with:
+          ref: vulkan-iq4nl-dmmv
+          fetch-depth: 5
+
+      - name: Checkout de la base (solo variante base757)
+        if: matrix.variant == 'base757'
+        run: git checkout ${{ env.BASE_SHA }}
+
+      - name: Verificar variante
+        shell: bash
+        run: |
+          echo "HEAD: $(git rev-parse HEAD)"
+          echo "HEAD corto: $(git rev-parse --short HEAD)"
+          SHADER=ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_nl.comp
+          if [ "${{ matrix.variant }}" = "base757" ]; then
+            if [ -e "$SHADER" ]; then
+              echo "::error::base757 NO deberia tener $SHADER"
+              exit 1
+            fi
+            echo "OK: base757 sin shader dedicado (como se espera)"
+          else
+            if [ ! -e "$SHADER" ]; then
+              echo "::error::pr deberia tener $SHADER"
+              exit 1
+            fi
+            echo "OK: pr con shader dedicado presente"
+          fi
+
+      # ------------------------------------------------------------------
+      # Dependencias Linux (identicas a release.yml, job ubuntu-vulkan)
+      # ------------------------------------------------------------------
+      - name: Instalar Vulkan SDK (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential mesa-vulkan-drivers vulkan-sdk libssl-dev
+
+      # ------------------------------------------------------------------
+      # Dependencias Windows (identicas a release.yml, job windows)
+      # ------------------------------------------------------------------
+      - name: Instalar Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -o $env:RUNNER_TEMP\VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      # Sin Ninja/LLVM: se usa el generador por defecto de Visual Studio
+      # (MSVC), igual que el job vulkan x64 de release.yml.
+
+      # ------------------------------------------------------------------
+      # Build Linux
+      # ------------------------------------------------------------------
+      - name: Configurar (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_CPU_ALL_VARIANTS=OFF \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DGGML_RPC=OFF \
+            -DLLAMA_CONNECT=OFF \
+            -DLLAMA_CURL=OFF
+
+      - name: Compilar (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake --build build --config Release \
+            --target test-backend-ops llama-bench llama-cli llama-server \
+            --parallel
+
+      # ------------------------------------------------------------------
+      # Build Windows
+      #
+      # Igual que el job "vulkan" x64 de release.yml: generador por
+      # defecto de Visual Studio (MSVC), sin -G, sin Ninja/LLVM, sin
+      # vcvarsall.bat. Con BACKEND_DL=OFF los backends se enlazan dentro
+      # de ggml.dll/ggml-vulkan.dll y no hacen falta variantes de CPU.
+      # Con el generador VS los artefactos van a build/bin/Release.
+      # ------------------------------------------------------------------
+      - name: Configurar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S . -B build `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=OFF `
+            -DGGML_CPU_ALL_VARIANTS=OFF `
+            -DGGML_VULKAN=ON `
+            -DLLAMA_BUILD_TESTS=ON `
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DGGML_RPC=OFF `
+            -DLLAMA_CONNECT=OFF `
+            -DLLAMA_CURL=OFF
+
+      - name: Compilar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target test-backend-ops llama-bench llama-cli llama-server --parallel
+          echo "--- build/bin ---"; Get-ChildItem build/bin -ErrorAction SilentlyContinue | Select-Object Name
+          echo "--- build/bin/Release ---"; Get-ChildItem build/bin/Release | Select-Object Name
+
+      # ------------------------------------------------------------------
+      # Empaquetado
+      # ------------------------------------------------------------------
+      - name: Empaquetar (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST="dist/iq4nl-${{ matrix.variant }}-linux-vulkan"
+          mkdir -p "$DIST"
+          for exe in test-backend-ops llama-bench llama-cli llama-server; do
+            cp -L "build/bin/$exe" "$DIST/$exe"
+          done
+          # Todas las libs dinamicas, conservando los symlinks .so -> version
+          cp -a build/bin/*.so* "$DIST/"
+          # Chequeo pre-empaquetado: fallar si falta algo critico.
+          for exe in test-backend-ops llama-bench llama-cli llama-server; do
+            if [ ! -x "$DIST/$exe" ]; then echo "::error::falta $DIST/$exe"; exit 1; fi
+          done
+          if ! ls "$DIST"/libggml-vulkan.so* >/dev/null 2>&1; then
+            echo "::error::falta libggml-vulkan.so* en $DIST"; exit 1
+          fi
+          printf '%s\n' \
+            'Binario de PRUEBA iq4nl (NO release oficial). Verificar con:' \
+            '  ./llama-bench --version' \
+            'Nota: debe arrancar sin LD_LIBRARY_PATH (RPATH $ORIGIN).' \
+            '' \
+            'Correctitud del shader (solo en la variante con el shader):' \
+            "  ./test-backend-ops test -b Vulkan0 -o MUL_MAT    -p 'type_a=iq4_nl'" \
+            "  ./test-backend-ops test -b Vulkan0 -o MUL_MAT_ID -p 'type_a=iq4_nl'" \
+            '' \
+            'Rendimiento (ambas variantes, misma maquina y comando):' \
+            '  ./llama-bench -m <modelo-iq4_nl.gguf> -p 0 -n 128 -r 5 -ngl 99' \
+            '  ./llama-bench -m <modelo-iq4_nl.gguf> -p 4,5,6,8 -n 0 -r 5 -ngl 99' \
+            > "$DIST/README-TEST.txt"
+          # test-backend-ops --help devuelve rc=1 (verificado en local);
+          # se captura la salida y se busca "Usage:" sin romper pipefail.
+          (cd "$DIST" && ./llama-bench --version && ./llama-bench --list-devices >/dev/null && out=$(./test-backend-ops --help 2>&1 || true) && echo "$out" | grep -q "Usage:")
+          tar -czvf "iq4nl-${{ matrix.variant }}-linux-vulkan.tar.gz" -C dist "iq4nl-${{ matrix.variant }}-linux-vulkan"
+          ls -la
+
+      - name: Empaquetar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = "dist\iq4nl-${{ matrix.variant }}-win-vulkan"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          foreach ($exe in @('test-backend-ops','llama-bench','llama-cli','llama-server')) {
+            Copy-Item "build\bin\Release\$exe.exe" "$dist\$exe.exe"
+          }
+          Copy-Item "build\bin\Release\*.dll" $dist\
+          @"
+          Binario de PRUEBA iq4nl (NO release oficial). Verificar con:
+            .\llama-bench.exe --version
+
+          Correctitud del shader (solo en la variante con el shader):
+            .\test-backend-ops.exe test -b Vulkan0 -o MUL_MAT    -p 'type_a=iq4_nl'
+            .\test-backend-ops.exe test -b Vulkan0 -o MUL_MAT_ID -p 'type_a=iq4_nl'
+
+          Rendimiento (ambas variantes, misma maquina y comando):
+            .\llama-bench.exe -m <modelo-iq4_nl.gguf> -p 0 -n 128 -r 5 -ngl 99
+            .\llama-bench.exe -m <modelo-iq4_nl.gguf> -p 4,5,6,8 -n 0 -r 5 -ngl 99
+          "@ | Set-Content -Path "$dist\README-TEST.txt" -Encoding utf8
+          # Chequeo pre-empaquetado: fallar si falta algo critico.
+          foreach ($exe in @('test-backend-ops','llama-bench','llama-cli','llama-server')) {
+            if (-not (Test-Path "$dist\$exe.exe")) { Write-Host "::error::falta $dist\$exe.exe"; exit 1 }
+          }
+          if (-not (Test-Path "$dist\ggml-vulkan.dll")) { Write-Host "::error::falta $dist\ggml-vulkan.dll"; exit 1 }
+          # test-backend-ops.exe --help devuelve rc=1 (verificado en local
+          # con el binario Linux): se captura la salida y se busca "Usage:".
+          Push-Location $dist
+          .\llama-bench.exe --version
+          .\llama-bench.exe --list-devices | Out-Null
+          $help = .\test-backend-ops.exe --help 2>&1 | Out-String
+          if ($help -notmatch 'Usage:') { Write-Host "::error::test-backend-ops.exe --help sin Usage:"; exit 1 }
+          Pop-Location
+          7z a -snl "iq4nl-${{ matrix.variant }}-win-vulkan.zip" ".\$dist"
+          Get-ChildItem
+
+      - name: Subir artefacto (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iq4nl-${{ matrix.variant }}-linux-vulkan
+          path: iq4nl-${{ matrix.variant }}-linux-vulkan.tar.gz
+          if-no-files-found: error
+
+      - name: Subir artefacto (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iq4nl-${{ matrix.variant }}-win-vulkan
+          path: iq4nl-${{ matrix.variant }}-win-vulkan.zip
+          if-no-files-found: error
+
+  publish:
+    name: publicar pre-release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Descargar artefactos
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Aplanar archivos
+        run: |
+          mkdir -p release-assets
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) \
+            -exec cp -v {} release-assets/ \;
+          ls -la release-assets
+          test "$(ls release-assets | wc -l)" -eq 4
+
+      - name: Publicar o actualizar la Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view iq4nl-test-bins --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && EXISTS=1 || EXISTS=0
+          if [ "$EXISTS" = "1" ]; then
+            gh release upload iq4nl-test-bins release-assets/* \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create iq4nl-test-bins release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target ci-iq4nl-bins \
+              --title "IQ4_NL test bins (base757 vs PR)" \
+              --prerelease \
+              --notes "Binarios portables de PRUEBA para el shader dedicado iq4_nl (mat-vec). No son un release oficial de llama.cpp.
+
+          Variantes:
+          - base757: origin/master SIN el shader - 757b728aa93d7d14052e14abc0d2badb9f4ff380
+          - pr:      fork stornic56, rama vulkan-iq4nl-dmmv - 35f028ca1e548e0b2c030f4158db1a159c3ccabb
+
+          Contenido de cada paquete: test-backend-ops, llama-bench, llama-cli, llama-server + todas las librerias dinamicas (build/bin). Sin instalacion: descomprimir y ejecutar desde esa carpeta.
+
+          Pruebas (misma maquina, misma linea de comandos, solo cambia la carpeta):
+            # correctitud (variante pr)
+            ./test-backend-ops test -b Vulkan0 -o MUL_MAT    -p 'type_a=iq4_nl'
+            ./test-backend-ops test -b Vulkan0 -o MUL_MAT_ID -p 'type_a=iq4_nl'
+
+            # rendimiento token generation (ambas variantes)
+            ./llama-bench -m <modelo-iq4_nl.gguf> -p 0 -n 128 -r 5 -ngl 99
+
+            # rendimiento con lotes pequenos (ambas variantes)
+            ./llama-bench -m <modelo-iq4_nl.gguf> -p 4,5,6,8 -n 0 -r 5 -ngl 99
+
+          En Windows usar .\\\\test-backend-ops.exe / .\\\\llama-bench.exe.
+          "
+          fi
+          gh release view iq4nl-test-bins --repo "$GITHUB_REPOSITORY" --json tagName,isPrerelease,assets --jq '{tag:.tagName, prerelease:.isPrerelease, assets:[.assets[].name]}'
