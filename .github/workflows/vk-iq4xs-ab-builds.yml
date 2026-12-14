@@ -1,0 +1,285 @@
+# Temporary A/B Vulkan build workflow for the iq4_xs byte-pair LUT change.
+#
+# Builds the same tree twice per OS: once with the PR shader ("pr") and once with
+# only mul_mat_vec_iq4_xs.comp restored to the previous commit ("base"). Everything
+# else (flags, compiler, runner, tests) is identical, so any difference a reviewer
+# measures on NVIDIA/AMD hardware comes from the shader alone.
+#
+# Recipes mirror .github/workflows/build-vulkan.yml (Linux) and
+# .github/workflows/release.yml (Windows, vulkan job).
+name: vk-iq4xs AB builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['vk-iq4xs-pair-lut-builds']
+
+permissions:
+  contents: read
+
+env:
+  VULKAN_VERSION: 1.4.357.0
+
+jobs:
+  build:
+    name: ${{ matrix.artifact }} (${{ matrix.variant }})
+    runs-on: ${{ matrix.os }}
+    outputs:
+      base_commit: ${{ steps.commits.outputs.base_commit }}
+      pr_commit: ${{ steps.commits.outputs.pr_commit }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            variant: base
+            artifact: llama-vk-linux-base
+          - os: ubuntu-latest
+            variant: pr
+            artifact: llama-vk-linux-pr
+          - os: windows-latest
+            variant: base
+            artifact: llama-vk-windows-base
+          - os: windows-latest
+            variant: pr
+            artifact: llama-vk-windows-pr
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Restore baseline shader (base variant only)
+        if: ${{ matrix.variant == 'base' }}
+        run: |
+          git checkout HEAD~2 -- ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp
+          echo "Restored mul_mat_vec_iq4_xs.comp from HEAD~2"
+
+      - name: Resolve compared commits
+        id: commits
+        shell: bash
+        run: |
+          echo "base_commit=$(git rev-parse HEAD~2)" >> "$GITHUB_OUTPUT"
+          echo "pr_commit=$(git rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
+
+      - name: Show build identity
+        shell: bash
+        run: |
+          echo "variant       = ${{ matrix.variant }}"
+          echo "runner os     = ${{ matrix.os }}"
+          echo "git HEAD      = $(git rev-parse HEAD)"
+          echo "--- git status --short ---"
+          git status --short
+          echo "--- shader sha256 ---"
+          tr -d '\r' < ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp | sha256sum
+
+      - name: Abort if base and pr shaders are identical
+        shell: bash
+        run: |
+          SHADER="ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp"
+          if [ "${{ matrix.variant }}" = "base" ]; then
+            REF=$(git rev-parse HEAD~2)
+          else
+            REF=$(git rev-parse HEAD~1)
+          fi
+          EXPECTED=$(git show "$REF:$SHADER" | tr -d '\r' | sha256sum | awk '{print $1}')
+          ACTUAL=$(tr -d '\r' < "$SHADER" | sha256sum | awk '{print $1}')
+          echo "expected ($REF) = $EXPECTED"
+          echo "actual           = $ACTUAL"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::shader mismatch for variant '${{ matrix.variant }}'"
+            exit 1
+          fi
+          # The two compared commits must carry different shaders, otherwise the
+          # A/B would be comparing a build against itself.
+          BASE_HASH=$(git show "$(git rev-parse HEAD~2):$SHADER" | tr -d '\r' | sha256sum | awk '{print $1}')
+          PR_HASH=$(git show "$(git rev-parse HEAD~1):$SHADER" | tr -d '\r' | sha256sum | awk '{print $1}')
+          echo "HEAD~2 shader = $BASE_HASH"
+          echo "HEAD~1 shader = $PR_HASH"
+          if [ "$BASE_HASH" = "$PR_HASH" ]; then
+            echo "::error::HEAD~2 and HEAD~1 have identical shaders; the A/B would be meaningless"
+            exit 1
+          fi
+
+      # --- Linux ---------------------------------------------------------
+      - name: Dependencies (linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential cmake ninja-build libvulkan-dev libssl-dev
+
+      - name: Configure (linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          cmake -B build \
+            -G "Ninja" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_VULKAN=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+
+      - name: Build (linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: cmake --build build -j $(nproc) --target llama-bench test-backend-ops
+
+      # --- Windows -------------------------------------------------------
+      - name: Install Vulkan SDK (windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+
+      - name: Install Ninja (windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: choco install ninja -y
+
+      - name: Install LLVM (windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          choco install llvm --version=22.1.8 -y
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Configure (windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_NATIVE=OFF `
+            -DGGML_VULKAN=ON `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DLLAMA_BUILD_SERVER=OFF
+
+      - name: Build (windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: cmake --build build -j $env:NUMBER_OF_PROCESSORS --target llama-bench test-backend-ops
+
+      # --- Package -------------------------------------------------------
+      - name: Write BUILD_INFO.txt (linux)
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          {
+            echo "variant=${{ matrix.variant }}"
+            echo "os=${{ matrix.os }}"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "shader_sha256=$(tr -d '\r' < ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp | sha256sum | awk '{print $1}')"
+            echo "test: ./test-backend-ops test -b Vulkan0 -o MUL_MAT,MUL_MAT_ID -p 'type_a=iq4_xs'"
+            echo "test (force fp mat-vec): GGML_VK_DISABLE_MMVQ=1 ./test-backend-ops test -b Vulkan0 -o MUL_MAT,MUL_MAT_ID -p 'type_a=iq4_xs'"
+            echo "bench: ./llama-bench -m <model.gguf> -p 0 -n 128 -r 1 -ngl 99"
+            echo "kern:  GGML_VK_DISABLE_MMVQ=1 ./test-backend-ops perf -b Vulkan0 -o MUL_MAT -p 'type_a=iq4_xs,type_b=f32,m=4096,n=[1-8],k=14336,'"
+          } > build/bin/BUILD_INFO.txt
+          cat build/bin/BUILD_INFO.txt
+
+      - name: Write BUILD_INFO.txt (windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: |
+          # bash + tr -d '\r': on Windows runners git may check the shader out with CRLF,
+          # which would change the hash vs the Linux build. Normalising keeps both equal.
+          SHADER_FILE="ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp"
+          shader=$(tr -d '\r' < "$SHADER_FILE" | sha256sum | awk '{print $1}')
+          {
+            echo "variant=${{ matrix.variant }}"
+            echo "os=${{ matrix.os }}"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "shader_sha256=$shader"
+            echo "test: .\\test-backend-ops.exe test -b Vulkan0 -o MUL_MAT,MUL_MAT_ID -p 'type_a=iq4_xs'"
+            echo "test (force fp mat-vec): \$env:GGML_VK_DISABLE_MMVQ=1; .\\test-backend-ops.exe test -b Vulkan0 -o MUL_MAT,MUL_MAT_ID -p 'type_a=iq4_xs'"
+            echo "bench: .\\llama-bench.exe -m <model.gguf> -p 0 -n 128 -r 1 -ngl 99"
+            echo "kern:  \$env:GGML_VK_DISABLE_MMVQ=1; .\\test-backend-ops.exe perf -b Vulkan0 -o MUL_MAT -p 'type_a=iq4_xs,type_b=f32,m=4096,n=[1-8],k=14336,'"
+          } > build/bin/BUILD_INFO.txt
+          cat build/bin/BUILD_INFO.txt
+
+      - name: Pack artifacts (linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          mkdir -p pkg
+          cp build/bin/llama-bench build/bin/test-backend-ops build/bin/BUILD_INFO.txt pkg/
+          cp -L build/bin/*.so* pkg/ 2>/dev/null || true
+          tar -czf ${{ matrix.artifact }}.tar.gz -C pkg .
+          ls -la
+
+      - name: Pack artifacts (windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item build/bin/llama-bench.exe, build/bin/test-backend-ops.exe, build/bin/BUILD_INFO.txt pkg/
+          Get-ChildItem build/bin/*.dll -ErrorAction SilentlyContinue | Copy-Item -Destination pkg/
+          # No Compress-Archive: upload-artifact zips the folder itself.
+          Get-ChildItem pkg
+
+      - name: Upload artifact (linux, tar.gz keeps +x)
+        if: ${{ runner.os == 'Linux' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.tar.gz
+          if-no-files-found: error
+
+      - name: Upload artifact (windows, folder)
+        if: ${{ runner.os == 'Windows' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: pkg
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Publish the four packages as a single (idempotently updated) pre-release.
+  # ---------------------------------------------------------------------------
+  release:
+    name: publish pre-release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Assemble out/
+        run: |
+          mkdir -p out
+          cp dist/llama-vk-linux-base/llama-vk-linux-base.tar.gz out/
+          cp dist/llama-vk-linux-pr/llama-vk-linux-pr.tar.gz out/
+          (cd dist/llama-vk-windows-base && zip -r ../../out/llama-vk-windows-base.zip .)
+          (cd dist/llama-vk-windows-pr && zip -r ../../out/llama-vk-windows-pr.zip .)
+          ls -la out/
+
+      - name: Publish or update pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          TAG=vk-iq4xs-ab-test
+          NOTES="A/B Vulkan builds for the iq4_xs byte-pair LUT change.
+
+          base commit: ${{ needs.build.outputs.base_commit }}
+          pr commit:   ${{ needs.build.outputs.pr_commit }}
+
+          Quick check (Linux):
+            tar -xzf llama-vk-linux-pr.tar.gz && cd llama-vk-linux-pr
+            GGML_VK_DISABLE_MMVQ=1 ./test-backend-ops test -b Vulkan0 -o MUL_MAT,MUL_MAT_ID -p 'type_a=iq4_xs'
+            ./llama-bench -m <model.gguf> -p 0 -n 128 -r 1 -ngl 99"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG exists: uploading (clobber) + updating notes"
+            gh release upload "$TAG" out/* -R "$REPO" --clobber
+            gh release edit "$TAG" -R "$REPO" --title "Vulkan IQ4_XS A/B test builds" --notes "$NOTES" --prerelease
+          else
+            echo "Creating release $TAG"
+            gh release create "$TAG" out/* -R "$REPO" --target "$SHA" --title "Vulkan IQ4_XS A/B test builds" --notes "$NOTES" --prerelease
+          fi
