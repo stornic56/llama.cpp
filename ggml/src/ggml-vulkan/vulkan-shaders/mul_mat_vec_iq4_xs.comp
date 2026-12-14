@@ -8,6 +8,10 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+// Byte-pair LUT (packHalf2x16 of low/high nibble values) to do 1 shared lookup per byte
+// instead of 2 per nibble. Exact in fp16: all kvalues_iq4nl entries are integers in -127..113.
+shared uint iq4_pair[256];
+
 // dedicated iq4_xs mat-vec, mirrors mul_mat_vec_iq3_s.comp
 // one packed32 word per l, so the 6-bit subblock scale is hoisted to a single fma after register accumulation
 
@@ -28,21 +32,24 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
 
         [[unroll]] for (uint l = 0; l < 4; ++l) {
             const uint w = data_a_packed32[ibi].qs[4 * ib32 + l];
-            const u8vec4 q0 = unpack8(w & 0x0F0F0F0F);
-            const u8vec4 q1 = unpack8((w >> 4) & 0x0F0F0F0F);
+            const uvec4 q = uvec4(unpack8(w));
+            const vec2 p0 = unpackHalf2x16(iq4_pair[q.x]);
+            const vec2 p1 = unpackHalf2x16(iq4_pair[q.y]);
+            const vec2 p2 = unpackHalf2x16(iq4_pair[q.z]);
+            const vec2 p3 = unpackHalf2x16(iq4_pair[q.w]);
 
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
                 const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + l]);
                 const vec4 b1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 4 + l]);
 
-                sum[j] = fma(FLOAT_TYPE(b0.x), FLOAT_TYPE(kvalues_iq4nl[q0.x]),
-                        fma(FLOAT_TYPE(b0.y), FLOAT_TYPE(kvalues_iq4nl[q0.y]),
-                        fma(FLOAT_TYPE(b0.z), FLOAT_TYPE(kvalues_iq4nl[q0.z]),
-                        fma(FLOAT_TYPE(b0.w), FLOAT_TYPE(kvalues_iq4nl[q0.w]),
-                        fma(FLOAT_TYPE(b1.x), FLOAT_TYPE(kvalues_iq4nl[q1.x]),
-                        fma(FLOAT_TYPE(b1.y), FLOAT_TYPE(kvalues_iq4nl[q1.y]),
-                        fma(FLOAT_TYPE(b1.z), FLOAT_TYPE(kvalues_iq4nl[q1.z]),
-                        fma(FLOAT_TYPE(b1.w), FLOAT_TYPE(kvalues_iq4nl[q1.w]),
+                sum[j] = fma(FLOAT_TYPE(b0.x), FLOAT_TYPE(p0.x),
+                        fma(FLOAT_TYPE(b0.y), FLOAT_TYPE(p1.x),
+                        fma(FLOAT_TYPE(b0.z), FLOAT_TYPE(p2.x),
+                        fma(FLOAT_TYPE(b0.w), FLOAT_TYPE(p3.x),
+                        fma(FLOAT_TYPE(b1.x), FLOAT_TYPE(p0.y),
+                        fma(FLOAT_TYPE(b1.y), FLOAT_TYPE(p1.y),
+                        fma(FLOAT_TYPE(b1.z), FLOAT_TYPE(p2.y),
+                        fma(FLOAT_TYPE(b1.w), FLOAT_TYPE(p3.y),
                         sum[j]))))))));
             }
         }
@@ -84,6 +91,11 @@ void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
     init_iq_shmem(gl_WorkGroupSize);
+
+    for (uint b = gl_LocalInvocationIndex; b < 256; b += gl_WorkGroupSize.x) {
+        iq4_pair[b] = packHalf2x16(vec2(kvalues_iq4nl[b & 15], kvalues_iq4nl[b >> 4]));
+    }
+    barrier();
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {

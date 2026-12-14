@@ -14865,6 +14865,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  8, 16*256, { 1,  1}, {1, 1}));
     }
 
+    // Row-count boundary for the IQ4_XS mat-vec path: on Intel and Turing and newer NVIDIA the
+    // backend prefers the larger workgroup while m <= 8192 and k >= 1024, and falls back to the
+    // subgroup-sized workgroup above that cut. Cover both sides of it plus two larger row counts.
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{8192, 1024}, {8193, 1024}, {9216, 2560}, {12288, 1536}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, m, 1, k, { 1, 1 }, { 1, 1 }));
+    }
+
     // Multi-column MMVQ coverage for the Q4_K and IQ4 weight-reuse paths and a Q5_K control.
     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
         for (int n = 1; n <= 8; ++n) {
